@@ -10,6 +10,7 @@
 #include "sync_timer.h"
 #include <zephyr/irq.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/pm/pm.h>
 #include "utimer.h"
 
 LOG_MODULE_REGISTER(iso_sync_timer);
@@ -179,7 +180,7 @@ static void capture_irq_handler(const void *context)
 	}
 }
 
-int32_t sync_timer_init(void)
+static void sync_timer_configure(void)
 {
 	/* Enable clock for DMA2 and EVTRTR2 */
 	mem_addr_t reg = 0x43007010;
@@ -221,6 +222,43 @@ int32_t sync_timer_init(void)
 
 	/* Enable overflow interrupt */
 	utimer_chan->chan_interrupt_mask &= ~(UTIMER_OVERFLOW_BIT_MASK);
+}
+
+#if defined(CONFIG_PM_S2RAM)
+static bool sync_timer_started;
+/* The UTIMER and event router lose their configuration in suspend-to-RAM, after
+ * which the ISO capture event never fires and ISO-over-shared-memory RX stalls.
+ */
+static void sync_timer_pm_state_exit(enum pm_state state)
+{
+	if (state != PM_STATE_SUSPEND_TO_RAM) {
+		return;
+	}
+
+	sync_timer_configure();
+
+	if (sync_timer_started) {
+		((TIMER_RegInfo *)(UTIMER_BASE))->glb_cntr_start |= (1 << ISO_EVT_UTIMER_CHAN);
+	}
+}
+
+static struct pm_notifier sync_timer_pm_notifier = {
+	.state_exit = sync_timer_pm_state_exit,
+};
+#endif
+
+int32_t sync_timer_init(void)
+{
+	sync_timer_configure();
+
+#if defined(CONFIG_PM_S2RAM)
+	static bool notifier_registered;
+
+	if (!notifier_registered) {
+		pm_notifier_register(&sync_timer_pm_notifier);
+		notifier_registered = true;
+	}
+#endif
 
 	/* Connect IRQs */
 	IRQ_CONNECT(ISO_EVT_UTIMER_OVF_IRQ, ISO_EVT_UTIMER_OVF_IRQ_PRIO, overflow_irq_handler, 0,
@@ -248,6 +286,9 @@ uint32_t sync_timer_start(void (*sync_timer_capture_evt_cb)(void),
 
 	/* Global timer channel enable */
 	((TIMER_RegInfo *)(UTIMER_BASE))->glb_cntr_start |= (1 << ISO_EVT_UTIMER_CHAN);
+#if defined(CONFIG_PM_S2RAM)
+	sync_timer_started = true;
+#endif
 
 	/* LOG_DBG("ISO sync timer started"); */
 
